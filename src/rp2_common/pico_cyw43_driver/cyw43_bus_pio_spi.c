@@ -114,22 +114,41 @@ int cyw43_spi_init(cyw43_int_t *self) {
     bus_data->dma_in = -1;
     bus_data->dma_out = -1;
 
-    // On RP2040 (2 PIOs), force PIO0 for CYW43 — SCSI accel reserves SM1-3 for
-    // BLUESCSI_NETWORK builds, leaving SM0 for CYW43. PIO1 is used by SDIO and
-    // must not be shared with CYW43 SPI (concurrent transfers would corrupt both).
+    // On RP2040 (2 PIOs), force PIO1 for CYW43. PIO0 is fully consumed by the
+    // BlueSCSI SCSI accelerator (7 programs = 29 of 32 instruction slots) —
+    // loading the 6-slot SPI program there evicts scsi_sync_write, silently
+    // breaking synchronous SCSI writes (2026.04 regression). PIO1 hosts SDIO
+    // (26 slots on SM0/SM1); the SPI program fits the remaining 6 slots exactly
+    // and we claim SM3 to stay clear of SDIO's hardcoded state machines.
+    // Sharing PIO1 is safe because BlueSCSI runs CYW43 in poll mode
+    // (PICO_CYW43_ARCH_POLL=1): SPI transfers and SDIO both execute from the
+    // core0 main loop, never concurrently, so the read-modify-write accesses
+    // to the shared PIO CTRL register cannot race.
     // On RP2350+ (3 PIOs), auto-select finds PIO2 for Ultra's high GPIO pins.
 #if NUM_PIOS <= 2
-    bus_data->pio = pio0;
+// Placement is overridable at build time so the firmware can arrange its own
+// PIO instruction-slot budget (BlueSCSI: PIO0 = SCSI accel, PIO1 = SDIO).
+// Default PIO1/SM3: fits the 6 slots left by SDIO (26) and stays clear of
+// SDIO's hardcoded SM0/SM1. Builds using the SCSI pacer overlay (accel = 26
+// slots) may instead define CYW43_SPI_PIO_INSTANCE=pio0 CYW43_SPI_PIO_SM=0u.
+#ifndef CYW43_SPI_PIO_INSTANCE
+#define CYW43_SPI_PIO_INSTANCE pio1
+#endif
+#ifndef CYW43_SPI_PIO_SM
+#define CYW43_SPI_PIO_SM 3u
+#endif
+    bus_data->pio = CYW43_SPI_PIO_INSTANCE;
     if (!pio_can_add_program(bus_data->pio, &SPI_PROGRAM_FUNC)) {
         cyw43_spi_deinit(self);
         return CYW43_FAIL_FAST_CHECK(-CYW43_EIO);
     }
-    int claimed_sm = pio_claim_unused_sm(bus_data->pio, false);
-    if (claimed_sm < 0) {
+    const uint cyw43_sm = CYW43_SPI_PIO_SM;
+    if (pio_sm_is_claimed(bus_data->pio, cyw43_sm)) {
         cyw43_spi_deinit(self);
         return CYW43_FAIL_FAST_CHECK(-CYW43_EIO);
     }
-    bus_data->pio_sm = (uint)claimed_sm;
+    pio_sm_claim(bus_data->pio, cyw43_sm);
+    bus_data->pio_sm = cyw43_sm;
     bus_data->pio_offset = pio_add_program(bus_data->pio, &SPI_PROGRAM_FUNC);
 #else
     const uint min_gpio = MIN(CYW43_PIN_WL_CLOCK, MIN(CYW43_PIN_WL_DATA_IN, CYW43_PIN_WL_DATA_OUT));
